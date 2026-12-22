@@ -1,6 +1,6 @@
 """
 Narrates the Arabic translation (<name>_ar.txt or <name>_ar.srt produced by translate_transcript.py)
-as ONE audio file (MP3, optional WAV) with Gemini 3.8 Flash-Lite TTS, single narrator, free tier.
+as ONE audio file (Opus/OGG or MP3, optional WAV) with Gemini 3.8 Flash-Lite TTS, single narrator, free tier.
 
 Usage:
     python narrate_arabic.py <input_file> <output_prefix> [--plan]
@@ -18,7 +18,7 @@ Pipeline
   4. SYNTH    one request per chunk; one worker per API key runs in parallel (each key respects its own RPM),
               a per-day 429 retires that key and its chunk goes back to the queue. Every finished chunk is saved to disk at once (resume = run again).
               Truncated / too-short audio is detected and the chunk is split in two and redone.
-  5. ASSEMBLE chunks + pauses -> WAV -> MP3 (loudness-normalised) + chapters + report + spoken script.
+  5. ASSEMBLE chunks + pauses -> WAV -> OGG/MP3 (loudness-normalised) + chapters + report + spoken script.
               If the quota ends early, the finished leading part is written as *_partial* and exit code is 2.
 
 Environment
@@ -32,17 +32,18 @@ Environment
     NARRATE_RPM           default 3 (free tier) ; NARRATE_RPM_MARGIN seconds added to the gap (default 2.5)
     NARRATE_MAX_MINUTES   time budget (default 120)
     NARRATE_WAV           off (default) | on   (also write the full WAV)
-    NARRATE_MP3_KBPS      default 96
+    NARRATE_AUDIO         format:kbps, default opus:24 (opus 16-64 | mp3 24-96), mono speech
     NARRATE_WORKDIR       default narration_work
     NARRATE_WORKERS       parallel workers, one key each (default 0 = one per key; 1 = sequential)
     GEMINI_API_BASE       override the API base (tests)
 
 Exit codes: 0 complete | 2 incomplete (quota / time / chunk failure; partial output written) | 1 fatal.
-Uses only the Python standard library (+ ffmpeg for MP3 and rare resampling).
+Uses only the Python standard library (+ ffmpeg for encoding and rare resampling).
 """
 
 import base64
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -130,7 +131,10 @@ class Cfg:
         self.gap = 60.0 / self.rpm + max(0.0, env_num("NARRATE_RPM_MARGIN", 2.5))
         self.minutes = max(5.0, env_num("NARRATE_MAX_MINUTES", 120.0))
         self.wav = os.environ.get("NARRATE_WAV", "off").strip().lower() in ("on", "1", "true", "yes")
-        self.kbps = max(32, env_num("NARRATE_MP3_KBPS", 96, int))
+        fmt, _, rate = (os.environ.get("NARRATE_AUDIO", "").strip().lower() or "opus:24").partition(":")
+        self.fmt = fmt if fmt in ("opus", "mp3") else "opus"
+        low, high, default = (16, 64, 24) if self.fmt == "opus" else (24, 96, 32)
+        self.kbps = max(low, min(high, int(rate) if rate.isdigit() else default))
         self.workdir = os.environ.get("NARRATE_WORKDIR", "narration_work").strip() or "narration_work"
         self.workers = max(0, env_num("NARRATE_WORKERS", 0, int))   # 0 = one worker per key
 
@@ -158,15 +162,29 @@ def read_paragraphs(path):
     """Returns (paragraphs, is_srt)."""
     with open(path, "r", encoding="utf-8-sig") as f:
         raw = f.read().replace("\r\n", "\n")
-    items, is_srt = [], False
+    blocks, is_srt = [], False
     for block in re.split(r"\n\s*\n", raw.strip()):
         lines = [l.strip() for l in block.split("\n") if l.strip()]
-        if lines and lines[0].isdigit():
+        if len(lines) > 1 and lines[0].isdigit() and TS_RE.match(lines[1]):
             lines = lines[1:]
         if lines and TS_RE.match(lines[0]):
             is_srt = True
             lines = lines[1:]
-        lines = [re.sub(r"^[-\u2013\u2014]+\s*", "", l) for l in lines if AR_RE.search(l)]
+        if any(AR_RE.search(l) for l in lines):
+            blocks.append(lines)
+
+    def latin_only(line):
+        return not AR_RE.search(line) and re.search(r"[A-Za-z]", line)
+
+    # Bilingual file = most Arabic blocks also carry an English line. Otherwise an English-only line is just a
+    # wrapped part of the Arabic sentence (e.g. a long medical term) and must be kept.
+    hits = sum(any(latin_only(l) for l in b) for b in blocks)
+    bilingual = hits >= 2 and hits > len(blocks) / 2
+    items = []
+    for lines in blocks:
+        if bilingual:
+            lines = [l for l in lines if AR_RE.search(l)]
+        lines = [re.sub(r"^[-\u2013\u2014]+\s*", "", l) for l in lines]
         text = " ".join(l for l in lines if l).strip()
         if text:
             items.append(text)
@@ -201,7 +219,7 @@ def clean_for_speech(text, gloss="ay"):
     t = re.sub(r"[\"\u201c\u201d\u00ab\u00bb]", "", t)
     t = re.sub(r"\s[-\u2013\u2014]+\s", "\u060c ", t)
     t = t.replace("\u2026", ".").replace("|", " ")
-    t = re.sub(r"(\d)\s*%", "\\1 \u0628\u0627\u0644\u0645\u0626\u0629", t)
+    t = re.sub(r"(\d)\s*[%\u066a]", "\\1 \u0628\u0627\u0644\u0645\u0626\u0629", t)
     t = re.sub(r"[\u0000-\u0008\u000b-\u001f\U0001F000-\U0001FAFF\u2600-\u27BF]", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
     t = re.sub(r"\s+([\u060c.\u061f!\u061b:])", r"\1", t)
@@ -361,8 +379,8 @@ def post_json(url, key, body, timeout):
 
 
 class Api:
-    def __init__(self, keys, cfg):
-        self.keys, self.cfg = keys, cfg
+    def __init__(self, keys, cfg, first=0):
+        self.keys, self.cfg, self.first = keys, cfg, first
         self.bad, self.exhausted = set(), set()
         self.next_ok = {}
         self.used = Counter()
@@ -441,6 +459,12 @@ class Api:
                 raw = e.read().decode("utf-8", "ignore") if hasattr(e, "read") else ""
                 self.errs[e.code] += 1
                 last = f"HTTP {e.code}: {raw[:200]}"
+                low400 = raw.lower()
+                if e.code == 400 and ("api_key_invalid" in low400 or "api key not valid" in low400
+                                      or "api key expired" in low400):
+                    self.bad.add(ki)
+                    log(f"  key #{self.first + ki + 1} invalid (HTTP 400) -> not used again")
+                    continue
                 if e.code == 400:
                     if degrades < 3 and self.degrade(raw):
                         degrades += 1
@@ -449,7 +473,7 @@ class Api:
                     raise Fatal(f"HTTP 400 from the API: {raw[:400]}")
                 if e.code in (401, 403):
                     self.bad.add(ki)
-                    log(f"  key #{ki + 1} rejected (HTTP {e.code}) -> not used again")
+                    log(f"  key #{self.first + ki + 1} rejected (HTTP {e.code}) -> not used again")
                     continue
                 if e.code == 404:
                     raise Fatal(f"model {self.cfg.model} not found (HTTP 404). Check NARRATE_MODEL.")
@@ -459,13 +483,13 @@ class Api:
                     delay = float(m.group(1)) if m else 30.0
                     if "perday" in low or "per day" in low or "limit: 0" in low or '"limit": 0' in low or delay > 300:
                         self.exhausted.add(ki)
-                        log(f"  key #{ki + 1}: daily quota used up")
+                        log(f"  key #{self.first + ki + 1}: daily quota used up")
                         continue
                     limited += 1
                     if limited > 40:
                         raise ChunkFailed("rate limited too many times")
                     self.next_ok[ki] = time.time() + min(delay, 120) + random.uniform(1, 3)
-                    log(f"  key #{ki + 1}: per-minute limit, waiting {min(delay, 120):.0f}s")
+                    log(f"  key #{self.first + ki + 1}: per-minute limit, waiting {min(delay, 120):.0f}s")
                     continue
                 attempts += 1
                 log(f"  HTTP {e.code}, retry {attempts}/{MAX_ATTEMPTS}")
@@ -475,7 +499,7 @@ class Api:
                 last = str(e)[:200]
                 log(f"  unusable response ({last}), retry {attempts}/{MAX_ATTEMPTS}")
                 self.sleep(4 * attempts)
-            except (OSError, TimeoutError) as e:
+            except (OSError, http.client.HTTPException) as e:
                 attempts += 1
                 last = repr(e)[:200]
                 log(f"  network/timeout ({last}), retry {attempts}/{MAX_ATTEMPTS}")
@@ -493,35 +517,48 @@ class Run:
     def p(self, key, ext):
         return os.path.join(self.work, f"{key}.{ext}")
 
+    def save(self, key, ext, data):
+        """Atomic write: a killed run never leaves a half file in the cache."""
+        tmp = f"{self.p(key, ext)}.{threading.get_ident()}.tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, self.p(key, ext))
+
     def resolve(self, text, depth=0):
         """-> list of chunk keys (audio files) that together narrate `text`."""
         key = chunk_key(text, self.cfg)
         if os.path.isfile(self.p(key, "wav")):
             return [key]
+        split = False
         if os.path.isfile(self.p(key, "json")):
             try:
                 with open(self.p(key, "json"), encoding="utf-8") as f:
-                    parts = json.load(f).get("parts")
+                    meta = json.load(f)
+                parts = meta.get("parts")
                 if parts and all(os.path.isfile(self.p(k, "wav")) for k in parts):
                     return parts
+                split = bool(meta.get("split") or parts)
             except (OSError, ValueError):
                 pass
-        pcm, finish = self.api.synthesize(text)
-        self.fresh += 1
-        seconds, expected = dur(pcm), len(text) / CPS
-        short = seconds < SHORT_RATIO * expected or finish == "MAX_TOKENS"
-        if short and depth < 1 and len(text) > 800:
+        if not split:
+            pcm, finish = self.api.synthesize(text)
+            self.fresh += 1
+            seconds, expected = dur(pcm), len(text) / CPS
+            short = seconds < SHORT_RATIO * expected or finish == "MAX_TOKENS"
+            if short and depth < 2 and len(text) > 800:
+                split = True
+                self.splits += 1
+                self.save(key, "json", json.dumps({"split": True}).encode())
+                log(f"  audio too short ({seconds:.0f}s for ~{expected:.0f}s expected, finish={finish}) "
+                    f"-> splitting the chunk")
+        if split:
             a, b = halve(text)
-            self.splits += 1
-            log(f"  audio too short ({seconds:.0f}s for ~{expected:.0f}s expected, finish={finish}) -> splitting the chunk")
             keys = self.resolve(a, depth + 1) + self.resolve(b, depth + 1)
-            with open(self.p(key, "json"), "w", encoding="utf-8") as f:
-                json.dump({"parts": keys}, f)
+            self.save(key, "json", json.dumps({"parts": keys}).encode())
             return keys
-        with open(self.p(key, "wav"), "wb") as f:
-            f.write(make_wav(pcm))
-        with open(self.p(key, "json"), "w", encoding="utf-8") as f:
-            json.dump({"chars": len(text), "seconds": round(seconds, 1), "finish": finish, "model": self.cfg.model}, f)
+        self.save(key, "wav", make_wav(pcm))
+        self.save(key, "json", json.dumps({"chars": len(text), "seconds": round(seconds, 1), "finish": finish,
+                                           "model": self.cfg.model}).encode())
         if short:
             self.flags.append(f"{key}: short audio ({seconds:.0f}s, expected ~{expected:.0f}s) - check this part")
         elif seconds > 2.5 * expected:
@@ -537,19 +574,21 @@ class Run:
 
 def encode(prefix, wav_path, cfg, partial):
     suffix = "_partial" if partial else ""
-    mp3 = f"{prefix}{suffix}.mp3"
+    out = f"{prefix}{suffix}.{'ogg' if cfg.fmt == 'opus' else 'mp3'}"
+    codec = (["-c:a", "libopus", "-application", "voip", "-vbr", "on", "-compression_level", "10"]
+             if cfg.fmt == "opus" else ["-c:a", "libmp3lame", "-compression_level", "0"])
     if not shutil.which("ffmpeg"):
-        log("WARNING: ffmpeg not found - MP3 skipped, WAV kept.")
+        log("WARNING: ffmpeg not found - encoding skipped, WAV kept.")
         return None
     title = os.path.basename(prefix)
     cmd = ["ffmpeg", "-v", "error", "-y", "-i", wav_path, "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
-           "-ar", str(RATE), "-ac", "1", "-c:a", "libmp3lame", "-b:a", f"{cfg.kbps}k",
-           "-metadata", f"title={title}", "-metadata", "genre=Speech", mp3]
+           "-ar", str(RATE), "-ac", "1", *codec, "-b:a", f"{cfg.kbps}k",
+           "-metadata", f"title={title}", "-metadata", "genre=Speech", out]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
-        log(f"WARNING: MP3 encoding failed: {r.stderr[-300:]}")
+        log(f"WARNING: audio encoding failed: {r.stderr[-300:]}")
         return None
-    return mp3
+    return out
 
 
 def main():
@@ -598,15 +637,19 @@ def main():
     log(f"Workers: {n_workers} in parallel (one API key each)")
     queue = list(range(len(chunks)))
     results, failures, stops, fatals = {}, {}, [], []
-    lock, halt = threading.Lock(), threading.Event()
+    lock, halt = threading.Condition(), threading.Event()
+    busy = set()
     workers = []
 
-    def work(ki, api, run):
-        while not halt.is_set():
+    def work(api, run):
+        while True:
             with lock:
-                if not queue:
+                while not queue and busy and not halt.is_set():
+                    lock.wait(1.0)
+                if halt.is_set() or not queue:
                     return
                 n = queue.pop(0)
+                busy.add(n)
             log(f"Chunk {n + 1}/{len(chunks)} ({len(chunks[n])} chars)")
             try:
                 ks = run.resolve(chunks[n])
@@ -614,7 +657,7 @@ def main():
                     results[n] = ks
             except (QuotaExhausted, TimeUp) as e:
                 with lock:
-                    queue.insert(0, n)
+                    queue.append(n)
                     queue.sort()
                     stops.append(str(e))
                 log(f"worker stopped: {e}")
@@ -632,13 +675,17 @@ def main():
                 with lock:
                     failures[n] = repr(e)[:200]
                 log(f"chunk {n + 1} unexpected error: {e!r}")
+            finally:
+                with lock:
+                    busy.discard(n)
+                    lock.notify_all()
 
     threads = []
     for w, ki in enumerate(range(n_workers)):
-        api = Api([keys[ki]], cfg)
+        api = Api([keys[ki]], cfg, first=ki)
         run = Run(cfg, api)
         workers.append((ki, api, run))
-        th = threading.Thread(target=work, args=(ki, api, run), name=f"key{ki + 1}", daemon=True)
+        th = threading.Thread(target=work, args=(api, run), name=f"key{ki + 1}", daemon=True)
         threads.append(th)
         th.start()
         time.sleep(0.2)
@@ -680,6 +727,10 @@ def main():
         stop = (failures.get(n) and f"chunk {n + 1} failed: {failures[n]}") or (stops[0] if stops else "chunks missing")
         log(f"STOPPED: {len(done)}/{len(chunks)} leading chunks ready ({len(results)} chunks narrated in total): {stop}")
 
+    if not done and len(agg.bad) == n_workers:
+        print("ERROR: every API key was rejected. Check the GEMINI_API_KEY secrets.", file=sys.stderr)
+        return 1
+
     complete = stop is None
     pcm, chapters, t = [silence(PAUSE_START)], [], PAUSE_START
     for n, (text, ks) in enumerate(done, 1):
@@ -696,9 +747,9 @@ def main():
         wav_path = f"{prefix}{suffix}.wav"
         with open(wav_path, "wb") as f:
             f.write(make_wav(data))
-        mp3 = encode(prefix, wav_path, cfg, not complete)
-        if mp3:
-            out_files.append(mp3)
+        audio = encode(prefix, wav_path, cfg, not complete)
+        if audio:
+            out_files.append(audio)
             if not cfg.wav:
                 os.remove(wav_path)
             else:
