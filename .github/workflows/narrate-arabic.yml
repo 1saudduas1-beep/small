@@ -3,7 +3,7 @@ name: Narrate Arabic
 # Place this file at .github/workflows/narrate-arabic.yml. narrate_arabic.py lives at the repository root.
 #
 # Turns the Arabic translation (*_ar.txt / *_ar.srt) made by the "Transcribe Audio" workflow into ONE
-# narrated audio file (MP3) with Gemini 3.8 Flash-Lite TTS, single narrator, free tier.
+# narrated audio file (Opus .ogg, or MP3) with Gemini 3.8 Flash-Lite TTS, single narrator, free tier.
 #
 # Input (choose one):
 #   * source_run_id: the number in the URL of the finished "Transcribe Audio" run
@@ -59,6 +59,18 @@ on:
           - ay
           - comma
           - skip
+      audio_format:
+        description: 'Output audio format:kbps (opus = smallest, .ogg file; mp3 = widest compatibility)'
+        required: false
+        default: 'opus:24'
+        type: choice
+        options:
+          - 'opus:16'
+          - 'opus:24'
+          - 'opus:32'
+          - 'mp3:32'
+          - 'mp3:48'
+          - 'mp3:64'
       plan_only:
         description: 'Only show the plan (chunks, requests, days) and the spoken script; no API call, no quota used'
         required: false
@@ -88,6 +100,7 @@ jobs:
       NARRATE_CHUNK_CHARS: ${{ github.event.inputs.chunk_chars }}
       NARRATE_GLOSS: ${{ github.event.inputs.gloss }}
       NARRATE_WAV: ${{ github.event.inputs.also_wav == 'true' && 'on' || 'off' }}
+      NARRATE_AUDIO: ${{ github.event.inputs.audio_format }}
       NARRATE_WORKDIR: narration_work
       GH_TOKEN: ${{ github.token }}
 
@@ -216,7 +229,6 @@ jobs:
           NARRATE_MAX_MINUTES: '140'
           # NARRATE_MODEL: gemini-3.8-flash-lite-tts
           # NARRATE_STYLE: calm, clear and authoritative educational narration in Modern Standard Arabic
-          # NARRATE_MP3_KBPS: '96'
         run: |
           mkdir -p out
           ARGS=()
@@ -226,14 +238,14 @@ jobs:
           RC=$?
           set -e
           if [[ $RC -eq 2 ]]; then
-            echo "::warning::Narration is INCOMPLETE (daily quota / time). Run again with the SAME input after midnight Pacific time; finished chunks are reused. The finished part is in the audio artifact as *_partial.mp3."
+            echo "::warning::Narration is INCOMPLETE (daily quota / time). Run again with the SAME input after midnight Pacific time; finished chunks are reused. The finished part is in the audio artifact as *_partial.ogg / .mp3."
             echo "### Narration incomplete - re-run with the same input after the quota reset." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           exit $RC
 
       - name: Save finished audio chunks
-        if: ${{ always() && !cancelled() && github.event.inputs.plan_only != 'true' && hashFiles('narration_work/*.wav') != '' }}
+        if: ${{ always() && github.event.inputs.plan_only != 'true' && hashFiles('narration_work/*.wav') != '' }}
         uses: actions/cache/save@v4
         with:
           path: narration_work
@@ -247,19 +259,21 @@ jobs:
             echo '```'
             ls -lh out 2>/dev/null || echo "(no files)"
             echo '```'
-            echo "Audio is in the artifact **${SAFE_NAME}_audio** (MP3 only); reports are in **${SAFE_NAME}_reports**."
+            echo "Audio is in the artifact **${SAFE_NAME}_audio** (OGG or MP3); reports are in **${SAFE_NAME}_reports**."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # The audio goes alone in its own artifact (stored, not compressed: MP3 does not shrink), so it can be
-      # downloaded without the reports. The web page extracts the MP3 from the ZIP and saves it as a plain file.
+      # The audio goes alone in its own artifact (stored, not compressed: compressed audio does not shrink), so it can be
+      # downloaded without the reports. The web page extracts the audio from the ZIP and saves it as a plain file.
       - name: Upload audio artifact
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.SAFE_NAME }}_audio
           path: |
+            out/${{ env.SAFE_NAME }}.ogg
             out/${{ env.SAFE_NAME }}.mp3
             out/${{ env.SAFE_NAME }}.wav
+            out/${{ env.SAFE_NAME }}_partial.ogg
             out/${{ env.SAFE_NAME }}_partial.mp3
             out/${{ env.SAFE_NAME }}_partial.wav
           compression-level: 0
