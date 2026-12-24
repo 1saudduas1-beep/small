@@ -94,7 +94,7 @@ def download_video(url, stem, cookie_path, max_minutes, height, max_mb, start=0.
             pass
 
     opts = {
-        "format": "bv*+ba/b",
+        "format": "bv+ba/bv*+ba/b",  # separate best audio first
         # "res" is the SHORTER side, so vertical videos (Shorts) get the right quality too.
         # Closest resolution up to the cap, then H.264 + AAC (plays everywhere).
         "format_sort": [f"res:{height}", "vcodec:h264", "acodec:aac"],
