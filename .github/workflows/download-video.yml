@@ -106,7 +106,7 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write  # needed to publish the release
 
 jobs:
   download:
@@ -183,6 +183,8 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false  # the download tools must not see the write token
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -256,8 +258,9 @@ jobs:
           t = re.sub(r"_+", "_", t)
           t = re.sub(r"\s+", " ", t).strip(" _-")[:100]
           t = t.encode("utf-8")[:200].decode("utf-8", "ignore").strip(" _-") or str(vid) or "video"
-          part = "-".join(os.environ.get(v, "").replace(":", ".") for v in ("START_CLEAN", "END_CLEAN"))
-          name = f"{t} ({q}p)" if part == "-" else f"{t} ({q}p {part.strip('-')})"
+          vs, ve = (os.environ.get(v, "").replace(":", ".") for v in ("START_CLEAN", "END_CLEAN"))
+          part = f" {vs or '0'}-{ve or 'end'}" if vs or ve else ""
+          name = f"{t} ({q}p{part})"
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
               f.write(f"SAFE_NAME={name}\n")
           print(f"Output file: {name}.mp4")
@@ -299,3 +302,56 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: ${{ env.RETENTION_DAYS }}
+
+      # Direct download link on the run's summary page. GitHub mangles non-Latin asset names,
+      # so the asset gets a Latin name and the full title is kept as its label.
+      - name: Publish release and show the download link
+        timeout-minutes: 30
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SRC="video_out/${SAFE_NAME}.mp4"
+          SIZE=$(stat -c %s "$SRC")
+          if (( SIZE >= 2147483648 )); then
+            echo "::warning::File is 2 GB or more, too big for a release. Download it from the artifacts."
+            echo "⚠️ الملف أكبر من 2 GB، حمّله من قسم Artifacts." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          ASSET=$(python3 - <<'PY'
+          import os, re
+          name = os.environ["SAFE_NAME"]
+          latin = re.sub(r"[^A-Za-z0-9-]+", "_", name).strip("_-")[:100]
+          # Mostly non-Latin title: use a clear generic name instead of leftovers.
+          if sum(c.isascii() and c.isalnum() for c in name) * 2 < sum(c.isalnum() for c in name):
+              latin = f"video-run{os.environ['GITHUB_RUN_NUMBER']}_{os.environ.get('VIDEO_QUALITY') or '240'}p"
+          print((latin or "video") + ".mp4")
+          PY
+          )
+          mkdir -p "$RUNNER_TEMP/release"
+          cp "$SRC" "$RUNNER_TEMP/release/$ASSET"
+          # The run id keeps the tag unique, so another workflow's release is never overwritten.
+          TAG="video-run${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ID}"
+          FILE="$RUNNER_TEMP/release/$ASSET#${SAFE_NAME}.mp4"
+          publish() {
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" "$FILE" --clobber
+            else
+              gh release create "$TAG" "$FILE" --target "$GITHUB_SHA" --latest=false \
+                --title "$SAFE_NAME" --notes "Video from run ${GITHUB_RUN_NUMBER}"
+            fi
+          }
+          for i in 1 2 3; do
+            if publish; then break; fi
+            if (( i == 3 )); then echo "::error::Could not publish the release; use the artifact."; exit 1; fi
+            sleep $(( 15 * i ))
+          done
+          BASE="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases"
+          {
+            echo
+            echo "## ⬇️ روابط التحميل"
+            echo "**[تحميل الفيديو ($(( SIZE / 1048576 )) MB)](${BASE}/download/${TAG}/${ASSET})**"
+            echo
+            echo "${BASE}/download/${TAG}/${ASSET}"
+            echo
+            echo "صفحة الإصدار: ${BASE}/tag/${TAG}"
+          } >> "$GITHUB_STEP_SUMMARY"
