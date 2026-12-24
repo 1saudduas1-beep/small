@@ -31,6 +31,7 @@ import glob
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 
@@ -39,6 +40,8 @@ import download_youtube_audio as base
 DEFAULT_HEIGHT = 240
 ALLOWED_HEIGHTS = (144, 240, 360, 480, 720, 1080, 1440, 2160)
 DEFAULT_MAX_MB = 1500
+# When only a part is wanted, the whole video is downloaded first, so it may be much bigger than max_mb.
+FULL_SOURCE_MAX_MB = 8000
 
 
 def parse_start(text):
@@ -59,6 +62,21 @@ def parse_start(text):
     for x in parts:
         secs = secs * 60 + float(x)
     return secs
+
+
+def cut_part(path, stem, start, stop):
+    """Cut [start, stop] locally without re-encoding (starts on the keyframe at or before `start`)."""
+    part = stem + ".part-cut.mp4"
+    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-v", "error", "-ss", f"{start:.3f}", "-i", path]
+    if stop:
+        cmd += ["-t", f"{stop - start:.3f}"]
+    cmd += ["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-avoid_negative_ts", "make_zero",
+            "-movflags", "+faststart", part]
+    try:
+        subprocess.run(cmd, check=True, timeout=3600)
+    except (subprocess.SubprocessError, OSError) as e:
+        raise base.UserFacingError(f"Cutting the requested part failed ({type(e).__name__}).")
+    os.replace(part, path)
 
 
 def download_video(url, stem, cookie_path, max_minutes, height, max_mb, start=0.0, end=0.0):
@@ -90,18 +108,11 @@ def download_video(url, stem, cookie_path, max_minutes, height, max_mb, start=0.
         "socket_timeout": 30,
         "noprogress": True,
         "concurrent_fragment_downloads": 4,
-        "max_filesize": int(max_mb * 1_048_576),
+        "source_address": "0.0.0.0",  # IPv4 only: avoids connection timeouts on cloud runners
+        "max_filesize": int((max(max_mb, FULL_SOURCE_MAX_MB) if start or end else max_mb) * 1_048_576),
     }
     if cookie_path:
         opts["cookiefile"] = cookie_path
-    if start > 0 or end > 0:
-        from yt_dlp.utils import download_range_func
-        # Only the requested part; keyframe-accurate cut so playback begins exactly there.
-        opts["download_ranges"] = download_range_func([], [[start, end or float("inf")]])
-        opts["force_keyframes_at_cuts"] = True
-        # The exact cut re-encodes the video: use a fast, high-quality preset for that pass.
-        opts["external_downloader_args"] = {"ffmpeg_o": ["-preset", "veryfast", "-crf", "20"]}
-
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
         if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
@@ -128,18 +139,23 @@ def download_video(url, stem, cookie_path, max_minutes, height, max_mb, start=0.
             f"No .mp4 was produced (the file may exceed {max_mb:.0f} MB; pick a lower quality).",
             retryable=False,
         )
-    # max_filesize is per stream and ignored by ffmpeg range downloads: check the final file too.
-    if os.path.getsize(path) > max_mb * 1_048_576:
-        os.remove(path)
-        raise base.UserFacingError(f"The file exceeds {max_mb:.0f} MB; pick a lower quality or raise max_mb.")
     actual = base.probe_duration(path)
-    expected = selected
-    if expected and actual is not None and abs(actual - expected) > max(5.0, 0.02 * expected):
+    if duration and actual is not None and abs(actual - duration) > max(5.0, 0.02 * duration):
         os.remove(path)
         raise base.UserFacingError(
-            f"Downloaded video is {actual:.0f}s but about {expected:.0f}s was expected (partial download).",
+            f"Downloaded video is {actual:.0f}s but about {duration:.0f}s was expected (partial download).",
             retryable=True,
         )
+    if start or end:
+        cut_part(path, stem, start, stop)
+        actual = base.probe_duration(path)
+        # A keyframe cut may begin a few seconds early, so slightly longer is fine.
+        if selected and actual is not None and not selected - 5 <= actual <= selected + 30:
+            raise base.UserFacingError(f"The cut part is {actual:.0f}s but about {selected:.0f}s was expected.")
+    # max_filesize is per stream only: check the final file too.
+    if os.path.getsize(path) > max_mb * 1_048_576:
+        os.remove(path)
+        raise base.UserFacingError(f"The file exceeds {max_mb:.0f} MB; raise max_mb or choose a lower quality.")
     return path, actual
 
 
@@ -193,6 +209,7 @@ def main():
             except Exception as e:
                 message, retryable = base.classify_error(str(e), bool(cookie_path))
             if not retryable or attempt == base.ATTEMPTS:
+                message = message.removeprefix("ERROR: ")
                 print(f"ERROR: {message}", file=sys.stderr)
                 sys.exit(1)
             print(f"  failed ({message}); retrying in {base.RETRY_PAUSE_S * attempt}s...")
