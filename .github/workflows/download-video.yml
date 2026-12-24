@@ -42,6 +42,16 @@ on:
           - 'balanced'
           - 'strong'
           - 'max'
+      audio_quality:
+        description: 'جودة الصوت: original = صوت يوتيوب كما هو (الأفضل)، والأرقام kbps (64 = قناة واحدة)'
+        required: false
+        default: 'original'
+        type: choice
+        options:
+          - 'original'
+          - '128'
+          - '96'
+          - '64'
       codec:
         description: 'الترميز: h264 متوافق، h265 أصغر، av1 الأصغر والأبطأ'
         required: false
@@ -112,6 +122,7 @@ jobs:
       VIDEO_END: ${{ github.event.inputs.video_end }}
       COMPRESSION: ${{ github.event.inputs.compression }}
       CODEC: ${{ github.event.inputs.codec }}
+      AUDIO_QUALITY: ${{ github.event.inputs.audio_quality }}
       FPS: ${{ github.event.inputs.fps }}
       SPEED: ${{ github.event.inputs.speed }}
       MAX_MINUTES: ${{ github.event.inputs.max_minutes }}
@@ -275,9 +286,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Compress video
-        if: ${{ env.COMPRESSION != 'off' }}
+        if: ${{ env.COMPRESSION != 'off' || env.AUDIO_QUALITY != 'original' }}
         run: |
-          python compress_video.py "video_out/${SAFE_NAME}.mp4" "${COMPRESSION:-strong}" "${CODEC:-h265}" "${FPS:-15}" "${SPEED:-fast}"
+          python compress_video.py "video_out/${SAFE_NAME}.mp4" "${COMPRESSION:-strong}" "${CODEC:-h265}" "${FPS:-15}" "${SPEED:-fast}" "${AUDIO_QUALITY:-original}"
           ls -lh "video_out/${SAFE_NAME}.mp4"
 
       # Uploaded UNZIPPED as its own artifact so it can be opened/played directly on a phone.
