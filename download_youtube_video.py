@@ -3,7 +3,7 @@ Downloads ONE YouTube video (video + audio, merged into a phone-friendly .mp4)
 with yt-dlp, reusing the helpers of download_youtube_audio.py.
 
 Usage:
-    python download_youtube_video.py <youtube_url> <output_stem> <result_file> [max_height] [start]
+    python download_youtube_video.py <youtube_url> <output_stem> <result_file> [max_height] [start] [end]
 
     The video is saved as <output_stem>.mp4 and its file name is written to
     <result_file>. max_height (default 240) caps the resolution: the best
@@ -13,6 +13,10 @@ Usage:
     start (optional) = where the download begins: a plain number = MINUTES
     (30 = minute 30), MM:SS (30:00), HH:MM:SS (1:30:00), or 1h2m3s / 90s. Empty / 0 = from the beginning. Everything from
     that point to the end of the video is downloaded.
+
+    end (optional) = where the download stops, same formats as start (156 =
+    minute 156). Empty = the end of the video. YOUTUBE_MAX_MINUTES applies to
+    the selected part, not to the whole video.
 
 Requirements on the runner: yt-dlp[default], Deno, ffmpeg/ffprobe (the workflow
 installs them). Cookies: same secrets as the audio downloader.
@@ -57,7 +61,7 @@ def parse_start(text):
     return secs
 
 
-def download_video(url, stem, cookie_path, max_minutes, height, max_mb, start=0.0):
+def download_video(url, stem, cookie_path, max_minutes, height, max_mb, start=0.0, end=0.0):
     import yt_dlp
 
     if not shutil.which("deno"):
@@ -72,9 +76,10 @@ def download_video(url, stem, cookie_path, max_minutes, height, max_mb, start=0.
             pass
 
     opts = {
-        "format": f"bv*[height<={height}]+ba/b[height<={height}]",
-        # H.264 + AAC first (plays everywhere), then the highest resolution allowed.
-        "format_sort": ["vcodec:h264", "res", "acodec:aac"],
+        "format": "bv*+ba/b",
+        # "res" is the SHORTER side, so vertical videos (Shorts) get the right quality too.
+        # Closest resolution up to the cap, then H.264 + AAC (plays everywhere).
+        "format_sort": [f"res:{height}", "vcodec:h264", "acodec:aac"],
         "merge_output_format": "mp4",
         "outtmpl": {"default": f"{stem}.%(ext)s"},
         "noplaylist": True,
@@ -84,32 +89,37 @@ def download_video(url, stem, cookie_path, max_minutes, height, max_mb, start=0.
         "extractor_retries": 3,
         "socket_timeout": 30,
         "noprogress": True,
+        "concurrent_fragment_downloads": 4,
         "max_filesize": int(max_mb * 1_048_576),
     }
     if cookie_path:
         opts["cookiefile"] = cookie_path
-    if start > 0:
+    if start > 0 or end > 0:
         from yt_dlp.utils import download_range_func
-        # From `start` to the end of the video; keyframe-accurate cut so playback begins exactly there.
-        opts["download_ranges"] = download_range_func([], [[start, float("inf")]])
+        # Only the requested part; keyframe-accurate cut so playback begins exactly there.
+        opts["download_ranges"] = download_range_func([], [[start, end or float("inf")]])
         opts["force_keyframes_at_cuts"] = True
+        # The exact cut re-encodes the video: use a fast, high-quality preset for that pass.
+        opts["external_downloader_args"] = {"ffmpeg_o": ["-preset", "veryfast", "-crf", "20"]}
 
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
         if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
             raise base.UserFacingError("Live streams / upcoming premieres are not supported.")
         duration = info.get("duration")
-        if duration and duration > max_minutes * 60:
-            raise base.UserFacingError(
-                f"The video is {duration / 60:.0f} min long; the limit is {max_minutes:.0f} min "
-                "(raise YOUTUBE_MAX_MINUTES if you really need it)."
-            )
         if start > 0 and duration and start >= duration:
             raise base.UserFacingError(
                 f"video_start ({start / 60:.1f} min) is beyond the video length ({duration / 60:.1f} min).")
+        stop = min(end, duration) if end and duration else (end or duration)
+        selected = stop - start if stop else None
+        if selected and selected > max_minutes * 60:
+            raise base.UserFacingError(
+                f"The selected part is {selected / 60:.0f} min long; the limit is {max_minutes:.0f} min "
+                "(raise max_minutes or choose a shorter range)."
+            )
         title = " ".join(str(info.get("title") or "").split())[:120]
         print(f"Video: {title} | duration: {(duration or 0) / 60:.1f} min | max height: {height}p"
-              + (f" | starting at {start:.0f}s" if start > 0 else ""))
+              + (f" | part: {start / 60:.1f} to {stop / 60:.1f} min" if (start or end) and stop else ""))
         result = ydl.process_ie_result(info, download=True)
 
     path = base.pick_output(result, stem)
@@ -118,8 +128,12 @@ def download_video(url, stem, cookie_path, max_minutes, height, max_mb, start=0.
             f"No .mp4 was produced (the file may exceed {max_mb:.0f} MB; pick a lower quality).",
             retryable=False,
         )
+    # max_filesize is per stream and ignored by ffmpeg range downloads: check the final file too.
+    if os.path.getsize(path) > max_mb * 1_048_576:
+        os.remove(path)
+        raise base.UserFacingError(f"The file exceeds {max_mb:.0f} MB; pick a lower quality or raise max_mb.")
     actual = base.probe_duration(path)
-    expected = (duration - start) if duration else None
+    expected = selected
     if expected and actual is not None and abs(actual - expected) > max(5.0, 0.02 * expected):
         os.remove(path)
         raise base.UserFacingError(
@@ -130,17 +144,20 @@ def download_video(url, stem, cookie_path, max_minutes, height, max_mb, start=0.
 
 
 def main():
-    if len(sys.argv) not in (4, 5, 6):
-        print("Usage: python download_youtube_video.py <youtube_url> <output_stem> <result_file> [max_height] [start]",
+    if len(sys.argv) not in (4, 5, 6, 7):
+        print("Usage: python download_youtube_video.py <youtube_url> <output_stem> <result_file> [max_height] [start] [end]",
               file=sys.stderr)
         sys.exit(1)
     url, stem, result_file = sys.argv[1:4]
     try:
-        height = int(sys.argv[4]) if len(sys.argv) == 5 else DEFAULT_HEIGHT
+        height = int(sys.argv[4]) if len(sys.argv) >= 5 else DEFAULT_HEIGHT
     except ValueError:
         height = DEFAULT_HEIGHT
     try:
-        start = parse_start(sys.argv[5]) if len(sys.argv) == 6 else 0.0
+        start = parse_start(sys.argv[5]) if len(sys.argv) >= 6 else 0.0
+        end = parse_start(sys.argv[6]) if len(sys.argv) == 7 else 0.0
+        if end and end <= start:
+            raise ValueError("video_end must be later than video_start")
     except ValueError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(2)
@@ -169,7 +186,7 @@ def main():
         for attempt in range(1, base.ATTEMPTS + 1):
             print(f"[attempt {attempt}/{base.ATTEMPTS}] Downloading video {video_id} (up to {height}p, from {start:.0f}s)...")
             try:
-                path, actual = download_video(clean_url, stem, cookie_path, max_minutes, height, max_mb, start)
+                path, actual = download_video(clean_url, stem, cookie_path, max_minutes, height, max_mb, start, end)
                 break
             except base.UserFacingError as e:
                 message, retryable = str(e), e.retryable
