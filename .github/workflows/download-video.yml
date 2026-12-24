@@ -3,7 +3,7 @@ name: Download YouTube Video
 # Place this file at .github/workflows/download-video.yml in the repository.
 # Standalone workflow: downloads ONE YouTube video (.mp4) - no transcription, no translation.
 # Needs at the repository root: download_youtube_video.py + download_youtube_audio.py
-# (the same scripts used by transcribe-2.yml).
+# (the latter is shared with transcribe-2.yml) + compress_video.py.
 # Optional secrets: YOUTUBE_COOKIES / YOUTUBE_COOKIES_B64 (same as the transcription workflow;
 # usually needed because YouTube blocks GitHub's datacenter IPs).
 # The video is uploaded UNZIPPED as its own artifact, so it plays directly on a phone.
@@ -32,13 +32,55 @@ on:
           - '480'
           - '720'
           - '1080'
+      compression:
+        description: 'مستوى الضغط (off = بدون)'
+        required: false
+        default: 'strong'
+        type: choice
+        options:
+          - 'off'
+          - 'balanced'
+          - 'strong'
+          - 'max'
+      codec:
+        description: 'الترميز: h264 متوافق، h265 أصغر، av1 الأصغر والأبطأ'
+        required: false
+        default: 'h265'
+        type: choice
+        options:
+          - 'h264'
+          - 'h265'
+          - 'av1'
+      fps:
+        description: 'أقصى عدد إطارات (15 للمحاضرات، original للفيديو كثير الحركة)'
+        required: false
+        default: '15'
+        type: choice
+        options:
+          - 'original'
+          - '24'
+          - '15'
+          - '10'
+      speed:
+        description: 'fast = أسرع، small = أصغر وأبطأ'
+        required: false
+        default: 'fast'
+        type: choice
+        options:
+          - 'fast'
+          - 'small'
       video_start:
-        description: 'Start point (empty = from the beginning): a plain number = minutes (30 = minute 30), or 30:00, 1:05:30, 90s. Everything from there to the end is downloaded'
+        description: 'Start point (empty = from the beginning): a plain number = minutes (30 = minute 30), or 30:00, 1:05:30, 90s. Downloads from there to video_end'
+        required: false
+        default: ''
+        type: string
+      video_end:
+        description: 'نقطة النهاية (فارغ = آخر الفيديو): 156 تعني الدقيقة 156، أو 2:36:00'
         required: false
         default: ''
         type: string
       max_minutes:
-        description: 'Refuse videos longer than this many minutes (10-600)'
+        description: 'أقصى طول للجزء المطلوب بالدقائق (10-600)'
         required: false
         default: '240'
         type: string
@@ -59,7 +101,7 @@ permissions:
 jobs:
   download:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 350
 
     # Untrusted inputs go through environment variables and are only used as quoted shell variables.
     env:
@@ -67,6 +109,11 @@ jobs:
       BASE_NAME: ${{ github.event.inputs.base_name }}
       VIDEO_QUALITY: ${{ github.event.inputs.video_quality }}
       VIDEO_START: ${{ github.event.inputs.video_start }}
+      VIDEO_END: ${{ github.event.inputs.video_end }}
+      COMPRESSION: ${{ github.event.inputs.compression }}
+      CODEC: ${{ github.event.inputs.codec }}
+      FPS: ${{ github.event.inputs.fps }}
+      SPEED: ${{ github.event.inputs.speed }}
       MAX_MINUTES: ${{ github.event.inputs.max_minutes }}
       MAX_MB: ${{ github.event.inputs.max_mb }}
       RETENTION: ${{ github.event.inputs.retention_days }}
@@ -75,7 +122,7 @@ jobs:
       - name: Validate and normalize inputs
         run: |
           python3 - <<'PY'
-          import os, re, sys
+          import os, re, sys, unicodedata
           def fail(msg):
               print(f"::error::{msg}")
               sys.exit(1)
@@ -88,17 +135,23 @@ jobs:
 
           raw = os.environ.get("BASE_NAME", "")
           # Typed name -> used as is (cleaned). Empty -> resolved later from the video title.
-          name = "".join(c if (c.isalnum() or c == "-") else "_" for c in raw.strip())
-          name = re.sub(r"_+", "_", name).strip("_-")[:80].strip("_-")
+          name = "".join(c if (c.isalnum() or c == "-" or unicodedata.category(c)[0] == "M") else "_"
+                         for c in raw.strip())
+          name = re.sub(r"_+", "_", name).strip("_-")[:80]
+          name = name.encode("utf-8")[:200].decode("utf-8", "ignore").strip("_-")
           auto = "0" if name else "1"
 
-          vs = os.environ.get("VIDEO_START", "").replace(" ", "")
-          if vs and not (
-              re.fullmatch(r"[0-9]+(\.[0-9]+)?", vs)
-              or re.fullmatch(r"[0-9]+:[0-5]?[0-9](:[0-5]?[0-9])?", vs)
-              or re.fullmatch(r"([0-9]+h)?([0-9]+m)?([0-9]+s)?", vs)
-          ):
-              fail("video_start must look like 30 (minutes), 30:00, 1:05:30 or 90s.")
+          def timestamp(var):
+              v = os.environ.get(var, "").replace(" ", "")
+              if v and not (
+                  re.fullmatch(r"[0-9]+(\.[0-9]+)?", v)
+                  or re.fullmatch(r"[0-9]+:[0-5]?[0-9](:[0-5]?[0-9])?", v)
+                  or re.fullmatch(r"([0-9]+h)?([0-9]+m)?([0-9]+s)?", v)
+              ):
+                  fail(f"{var.lower()} must look like 30 (minutes), 30:00, 1:05:30 or 90s.")
+              return v
+
+          vs, ve = timestamp("VIDEO_START"), timestamp("VIDEO_END")
 
           def num(var, lo, hi, default):
               v = (os.environ.get(var) or default).strip()
@@ -111,7 +164,7 @@ jobs:
           rd = num("RETENTION", 1, 90, "14")
 
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
-              f.write(f"SAFE_NAME={name}\nNAME_AUTO={auto}\nCLEAN_URL={url}\nSTART_CLEAN={vs}\n"
+              f.write(f"SAFE_NAME={name}\nNAME_AUTO={auto}\nCLEAN_URL={url}\nSTART_CLEAN={vs}\nEND_CLEAN={ve}\n"
                       f"MAX_MIN={mm}\nMAX_MBYTES={mb}\nRETENTION_DAYS={rd}\n")
           if name and name != raw.strip():
               print(f"::notice::Output file base name: {name} (adjusted to a safe file name)")
@@ -163,7 +216,7 @@ jobs:
           YOUTUBE_COOKIES_B64: ${{ secrets.YOUTUBE_COOKIES_B64 }}
         run: |
           python3 - <<'PY'
-          import os, re
+          import os, re, unicodedata
           import download_youtube_audio as base
 
           q = os.environ.get("VIDEO_QUALITY", "240")
@@ -187,10 +240,13 @@ jobs:
                   except OSError:
                       pass
 
-          t = "".join(c if (c.isalnum() or c in " -") else "_" for c in title)
+          t = "".join(c if (c.isalnum() or c in " -" or unicodedata.category(c)[0] == "M") else "_"
+                      for c in title)
           t = re.sub(r"_+", "_", t)
-          t = re.sub(r"\s+", " ", t).strip(" _-")[:100].strip(" _-") or str(vid) or "video"
-          name = f"{t} ({q}p)"
+          t = re.sub(r"\s+", " ", t).strip(" _-")[:100]
+          t = t.encode("utf-8")[:200].decode("utf-8", "ignore").strip(" _-") or str(vid) or "video"
+          part = "-".join(os.environ.get(v, "").replace(":", ".") for v in ("START_CLEAN", "END_CLEAN"))
+          name = f"{t} ({q}p)" if part == "-" else f"{t} ({q}p {part.strip('-')})"
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
               f.write(f"SAFE_NAME={name}\n")
           print(f"Output file: {name}.mp4")
@@ -203,7 +259,7 @@ jobs:
           YOUTUBE_MAX_MINUTES: ${{ env.MAX_MIN }}
           YOUTUBE_VIDEO_MAX_MB: ${{ env.MAX_MBYTES }}
         run: |
-          python download_youtube_video.py "$CLEAN_URL" video_download "$RUNNER_TEMP/video_file.txt" "${VIDEO_QUALITY:-240}" "$START_CLEAN"
+          python download_youtube_video.py "$CLEAN_URL" video_download "$RUNNER_TEMP/video_file.txt" "${VIDEO_QUALITY:-240}" "$START_CLEAN" "$END_CLEAN"
           NAME="$(cat "$RUNNER_TEMP/video_file.txt")"
           if [[ "$NAME" != "video_download.mp4" ]]; then
             echo "::error::Unexpected video file name from the downloader."
@@ -214,9 +270,15 @@ jobs:
           ls -lh "video_out/${SAFE_NAME}.mp4"
           SIZE_MB=$(( $(stat -c %s "video_out/${SAFE_NAME}.mp4") / 1048576 ))
           {
-            echo "### Video: \`${SAFE_NAME}.mp4\` - up to ${VIDEO_QUALITY:-240}p${START_CLEAN:+, from \`$START_CLEAN\`}"
+            echo "### Video: \`${SAFE_NAME}.mp4\` - up to ${VIDEO_QUALITY:-240}p${START_CLEAN:+, from \`$START_CLEAN\`}${END_CLEAN:+, to \`$END_CLEAN\`}"
             echo "Size: ${SIZE_MB} MB"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Compress video
+        if: ${{ env.COMPRESSION != 'off' }}
+        run: |
+          python compress_video.py "video_out/${SAFE_NAME}.mp4" "${COMPRESSION:-strong}" "${CODEC:-h265}" "${FPS:-15}" "${SPEED:-fast}"
+          ls -lh "video_out/${SAFE_NAME}.mp4"
 
       # Uploaded UNZIPPED as its own artifact so it can be opened/played directly on a phone.
       - name: Upload video artifact
