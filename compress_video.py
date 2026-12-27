@@ -5,8 +5,8 @@ result is not smaller, is incomplete, or ffmpeg fails.
 Usage:
     python compress_video.py <file.mp4> <off|balanced|strong|max> <h264|h265|av1> <original|24|15|10> [fast|small] [original|128|96|64]
 
-Audio quality is independent of the video compression level. "original" (default) copies the
-source AAC audio untouched.
+Audio quality is independent of the video compression level. The default is 64 (mono);
+"original" copies the source AAC audio untouched.
 """
 
 import json
@@ -113,7 +113,7 @@ def main():
         sys.exit(1)
     path, level, codec, fps = sys.argv[1:5]
     speed = sys.argv[5] if len(sys.argv) >= 6 else "fast"
-    quality = sys.argv[6] if len(sys.argv) == 7 else "original"
+    quality = sys.argv[6] if len(sys.argv) == 7 else "64"
     if level != "off" and level not in LEVELS or codec not in CODECS or fps not in FPS_CHOICES or speed not in PRESETS or quality not in AUDIO_CHOICES:
         print("ERROR: invalid compression settings.", file=sys.stderr)
         sys.exit(2)
